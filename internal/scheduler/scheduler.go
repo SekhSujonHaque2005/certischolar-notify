@@ -1,49 +1,70 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/certischolar/certischolar-notifications/internal/config"
+	"github.com/certischolar/certischolar-notifications/internal/consumer"
 	"github.com/certischolar/certischolar-notifications/internal/lua"
 	"github.com/certischolar/certischolar-notifications/internal/metrics"
 	"github.com/redis/go-redis/v9"
 )
 
 // Scheduler promotes delayed retry jobs from the delayed ZSET back onto the main
-// Redis dispatch stream on a configurable Upstash-friendly interval.
+// Redis dispatch stream, flushes failed Core status callbacks, and periodically triggers
+// Core outbox replay so jobs stuck during Redis/Core outages recover automatically.
 type Scheduler struct {
-	rdb     *redis.Client
-	cfg     *config.Config
-	metrics *metrics.Registry
-	logger  *slog.Logger
+	rdb        *redis.Client
+	cfg        *config.Config
+	httpClient *http.Client
+	metrics    *metrics.Registry
+	logger     *slog.Logger
 }
 
 // New constructs a Scheduler.
-func New(rdb *redis.Client, cfg *config.Config, reg *metrics.Registry, logger *slog.Logger) *Scheduler {
+func New(rdb *redis.Client, cfg *config.Config, httpClient *http.Client, reg *metrics.Registry, logger *slog.Logger) *Scheduler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	if reg == nil {
 		reg = metrics.NewRegistry()
 	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 5 * time.Second}
+	}
 	return &Scheduler{
-		rdb:     rdb,
-		cfg:     cfg,
-		metrics: reg,
-		logger:  logger,
+		rdb:        rdb,
+		cfg:        cfg,
+		httpClient: httpClient,
+		metrics:    reg,
+		logger:     logger,
 	}
 }
 
-// Start runs the periodic promotion loop until ctx is canceled.
+// Start runs the periodic promotion, status retry, and Core outbox replay loops until ctx cancels.
 func (s *Scheduler) Start(ctx context.Context) {
-	ticker := time.NewTicker(s.cfg.SchedulerPollInterval)
-	defer ticker.Stop()
+	pollInterval := s.cfg.SchedulerPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 15 * time.Second
+	}
+	replayInterval := s.cfg.OutboxReplayInterval
+	if replayInterval <= 0 {
+		replayInterval = 60 * time.Second
+	}
 
-	s.logger.Info("delayed retry scheduler started",
-		"poll_interval", s.cfg.SchedulerPollInterval.String(),
+	pollTicker := time.NewTicker(pollInterval)
+	replayTicker := time.NewTicker(replayInterval)
+	defer pollTicker.Stop()
+	defer replayTicker.Stop()
+
+	s.logger.Info("scheduler started",
+		"poll_interval", pollInterval.String(),
+		"outbox_replay_interval", replayInterval.String(),
 		"delayed_zset", s.cfg.DelayedZSet,
 	)
 
@@ -51,8 +72,11 @@ func (s *Scheduler) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-pollTicker.C:
 			s.PromoteDue(ctx)
+			s.FlushStatusRetries(ctx)
+		case <-replayTicker.C:
+			s.TriggerCoreOutboxReplay(ctx)
 		}
 	}
 }
@@ -93,4 +117,68 @@ func (s *Scheduler) PromoteDue(ctx context.Context) int {
 		s.metrics.DelayedQueueDepth.Store(depth)
 	}
 	return promoted
+}
+
+// FlushStatusRetries delivers Core status callbacks that failed during transient Core outages.
+func (s *Scheduler) FlushStatusRetries(ctx context.Context) int {
+	if s.cfg.StatusRetryZSet == "" {
+		return 0
+	}
+	now := time.Now().Unix()
+	dueEntries, err := lua.DelayedPopLua.Run(ctx, s.rdb, []string{s.cfg.StatusRetryZSet}, now, 50).StringSlice()
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Warn("status retry poll failed", "error", err)
+		}
+		return 0
+	}
+
+	delivered := 0
+	for _, raw := range dueEntries {
+		var n consumer.StatusNotification
+		if err := json.Unmarshal([]byte(raw), &n); err != nil || n.OutboxID == "" {
+			continue
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := consumer.PostCoreStatus(pCtx, s.httpClient, s.cfg, n)
+		cancel()
+		if err != nil {
+			_ = consumer.EnqueueStatusRetry(ctx, s.rdb, s.cfg, s.metrics, n)
+			continue
+		}
+		delivered++
+	}
+	return delivered
+}
+
+// TriggerCoreOutboxReplay asks certischolar-core to republish pending/stuck outbox rows
+// created while Redis or workers were unreachable.
+func (s *Scheduler) TriggerCoreOutboxReplay(ctx context.Context) bool {
+	if s.cfg.CoreInternalURL == "" || s.cfg.InternalEngineSecret == "" {
+		return false
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(
+		rCtx,
+		http.MethodPost,
+		s.cfg.CoreInternalURL+"/internal/v1/notify/outbox/replay/",
+		bytes.NewReader([]byte(`{}`)),
+	)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Internal-Engine-Secret", s.cfg.InternalEngineSecret)
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Warn("core outbox replay request failed", "error", err)
+		}
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }

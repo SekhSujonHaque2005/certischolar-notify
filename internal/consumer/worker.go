@@ -33,17 +33,20 @@ var (
 )
 
 const (
-	processedTTLSeconds = 30 * 24 * 3600
-	statusNotifyTimeout = 5 * time.Second
+	processedTTLSeconds   = 30 * 24 * 3600
+	statusNotifyTimeout   = 5 * time.Second
+	maxStatusRetryAttempts = 20
 )
 
-type coreStatusNotification struct {
-	outboxID string
-	status   string
-	provider string
-	msgID    string
-	reason   string
-	attempt  int
+// StatusNotification represents a durable Core outbox status callback.
+type StatusNotification struct {
+	OutboxID   string `json:"outbox_id"`
+	Status     string `json:"status"`
+	Provider   string `json:"provider"`
+	MsgID      string `json:"msg_id"`
+	Reason     string `json:"reason"`
+	Attempt    int    `json:"attempt"`
+	RetryCount int    `json:"retry_count,omitempty"`
 }
 
 // Worker processes Redis Stream notification jobs with Line-1 idempotency,
@@ -56,7 +59,7 @@ type Worker struct {
 	logger     *slog.Logger
 	metrics    *metrics.Registry
 
-	notifyChan chan coreStatusNotification
+	notifyChan chan StatusNotification
 	notifyOnce sync.Once
 	notifyWg   sync.WaitGroup
 }
@@ -87,7 +90,7 @@ func NewWorker(
 		httpClient: httpClient,
 		logger:     logger,
 		metrics:    reg,
-		notifyChan: make(chan coreStatusNotification, 1024),
+		notifyChan: make(chan StatusNotification, 1024),
 	}
 	w.startNotifier(ctx)
 	return w
@@ -234,7 +237,16 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg redis.XMessage) {
 		w.moveToDLQ(persistCtx, msgID, outboxID, lockKey, attempt, reason)
 		w.queueCoreStatus(outboxID, "dead_lettered", providerName, "", reason, attempt)
 
-	default: // DefiniteTransientFailure or AmbiguousTimeout
+	case dispatcher.OutcomeAmbiguousTimeout:
+		// Never blindly auto-retry after an ambiguous provider timeout because the provider
+		// may have already accepted the email. Halt safely for explicit reconciliation.
+		w.metrics.FailedTotal.Add(1)
+		w.metrics.AmbiguousTimeoutTotal.Add(1)
+		reason := fmt.Sprintf("ambiguous_timeout (%s): halted resend pending reconciliation (%v)", providerName, dispatchErr)
+		w.haltForReconciliation(persistCtx, msgID, outboxID, lockKey, attempt, reason)
+		w.queueCoreStatus(outboxID, "failed", providerName, "", reason, attempt)
+
+	default: // DefiniteTransientFailure
 		w.metrics.FailedTotal.Add(1)
 		reason := fmt.Sprintf("%s (%s): %v", outcome.String(), providerName, dispatchErr)
 		w.handleRetryOrDLQ(persistCtx, msgID, outboxID, to, template, subject, htmlBody, priority, attempt, reason)
@@ -295,6 +307,23 @@ func (w *Worker) handleRetryOrDLQ(
 		"delay_seconds", int(delay.Seconds()),
 		"reason", reason,
 	)
+}
+
+func (w *Worker) haltForReconciliation(ctx context.Context, msgID, outboxID, lockKey string, attempts int, reason string) {
+	targetStream := w.cfg.ReconcileStream
+	if targetStream == "" {
+		targetStream = w.cfg.DLQStream
+	}
+	processedKey := w.cfg.ProcessedKey(outboxID)
+	failedAt := time.Now().UTC().Format(time.RFC3339)
+	if err := lua.DlqLua.Run(ctx, w.rdb,
+		[]string{w.cfg.StreamName, targetStream, processedKey, lockKey},
+		w.cfg.ConsumerGroup, msgID, outboxID, reason, strconv.Itoa(attempts), failedAt, processedTTLSeconds,
+	).Err(); err != nil {
+		w.logger.Error("failed halting ambiguous job for reconciliation", "outbox_id", outboxID, "error", err)
+		return
+	}
+	w.logger.Warn("halted job after ambiguous timeout pending reconciliation", "outbox_id", outboxID, "stream", targetStream)
 }
 
 func (w *Worker) moveToDLQ(ctx context.Context, msgID, outboxID, lockKey string, attempts int, reason string) {
@@ -465,13 +494,13 @@ func (w *Worker) startNotifier(ctx context.Context) {
 }
 
 func (w *Worker) queueCoreStatus(outboxID, status, provider, msgID, reason string, attempt int) {
-	n := coreStatusNotification{
-		outboxID: outboxID,
-		status:   status,
-		provider: provider,
-		msgID:    msgID,
-		reason:   reason,
-		attempt:  attempt,
+	n := StatusNotification{
+		OutboxID: outboxID,
+		Status:   status,
+		Provider: provider,
+		MsgID:    msgID,
+		Reason:   reason,
+		Attempt:  attempt,
 	}
 	select {
 	case w.notifyChan <- n:
@@ -484,32 +513,75 @@ func (w *Worker) queueCoreStatus(outboxID, status, provider, msgID, reason strin
 	}
 }
 
-func (w *Worker) sendCoreStatus(ctx context.Context, n coreStatusNotification) {
-	url := fmt.Sprintf("%s/internal/v1/notify/job/%s/status/", w.cfg.CoreInternalURL, n.outboxID)
+func (w *Worker) sendCoreStatus(ctx context.Context, n StatusNotification) {
+	if err := PostCoreStatus(ctx, w.httpClient, w.cfg, n); err != nil {
+		w.logger.Warn("core status callback failed; queueing durable status retry",
+			"outbox_id", n.OutboxID, "status", n.Status, "error", err)
+		if err := EnqueueStatusRetry(context.Background(), w.rdb, w.cfg, w.metrics, n); err != nil {
+			w.logger.Error("failed queueing durable status retry", "outbox_id", n.OutboxID, "error", err)
+		}
+	}
+}
+
+// PostCoreStatus delivers an outbox status update to certischolar-core.
+// It returns a non-nil error only for transient failures (network, 429, 5xx) so callers know to retry.
+func PostCoreStatus(ctx context.Context, client *http.Client, cfg *config.Config, n StatusNotification) error {
+	url := fmt.Sprintf("%s/internal/v1/notify/job/%s/status/", cfg.CoreInternalURL, n.OutboxID)
 	payload := map[string]any{
-		"status":              n.status,
-		"provider":            n.provider,
-		"provider_message_id": n.msgID,
-		"reason":              n.reason,
-		"attempt_count":       n.attempt,
+		"status":              n.Status,
+		"provider":            n.Provider,
+		"provider_message_id": n.MsgID,
+		"reason":              n.Reason,
+		"attempt_count":       n.Attempt,
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return
+		return nil
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Engine-Secret", w.cfg.InternalEngineSecret)
+	req.Header.Set("X-Internal-Engine-Secret", cfg.InternalEngineSecret)
 
-	resp, err := w.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		w.logger.Warn("failed updating core outbox status", "outbox_id", n.outboxID, "status", n.status, "error", err)
-		return
+		return err
 	}
 	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return fmt.Errorf("core returned transient HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// EnqueueStatusRetry stores an undelivered status update in Redis for periodic scheduler retry.
+func EnqueueStatusRetry(ctx context.Context, rdb *redis.Client, cfg *config.Config, reg *metrics.Registry, n StatusNotification) error {
+	if rdb == nil || cfg.StatusRetryZSet == "" {
+		return errors.New("status retry store unconfigured")
+	}
+	if n.RetryCount >= maxStatusRetryAttempts {
+		return fmt.Errorf("exceeded max status retry attempts (%d)", maxStatusRetryAttempts)
+	}
+	n.RetryCount++
+	delaySeconds := math.Min(300, 5*math.Pow(2, float64(n.RetryCount-1)))
+	raw, err := json.Marshal(n)
+	if err != nil {
+		return err
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := rdb.ZAdd(pCtx, cfg.StatusRetryZSet, redis.Z{
+		Score:  float64(time.Now().Add(time.Duration(delaySeconds) * time.Second).Unix()),
+		Member: string(raw),
+	}).Err(); err != nil {
+		return err
+	}
+	if reg != nil {
+		reg.StatusRetryQueued.Add(1)
+	}
+	return nil
 }
 
 func computeBackoff(attempt int) time.Duration {

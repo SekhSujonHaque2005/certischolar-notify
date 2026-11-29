@@ -82,37 +82,51 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		idemKey = uuid.NewString()
 	}
 
-	if h.cfg.SMSWebhookURL != "" {
-		bodyBytes, _ := json.Marshal(map[string]string{
-			"phone_number":    payload.PhoneNumber,
-			"message":         payload.Message,
-			"idempotency_key": idemKey,
-		})
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.cfg.SMSWebhookURL, bytes.NewReader(bodyBytes))
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed building SMS request"})
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if h.cfg.SMSAPIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+h.cfg.SMSAPIKey)
-		}
-		resp, err := h.httpClient.Do(req)
-		if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
+	if h.cfg.SMSWebhookURL == "" {
+		if !h.cfg.SMSSimulate {
 			h.metrics.FailedTotal.Add(1)
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream SMS gateway rejected request"})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "SMS gateway is not configured"})
 			return
 		}
-		_ = resp.Body.Close()
-	} else {
-		h.logger.Info("SMS gateway URL not configured; logged simulated dispatch",
+		h.logger.Warn("SMS dispatched in explicit simulation mode (no external SMS sent)",
 			"idempotency_key", idemKey,
 			"recipient", privacy.MaskRecipient(payload.PhoneNumber),
 		)
+		h.metrics.ProcessedTotal.Add(1)
+		h.metrics.SMSSimulatedTotal.Add(1)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":          "SIMULATED",
+			"simulated":       true,
+			"channel":         "SMS",
+			"idempotency_key": idemKey,
+		})
+		return
 	}
+
+	bodyBytes, _ := json.Marshal(map[string]string{
+		"phone_number":    payload.PhoneNumber,
+		"message":         payload.Message,
+		"idempotency_key": idemKey,
+	})
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.cfg.SMSWebhookURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed building SMS request"})
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if h.cfg.SMSAPIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+h.cfg.SMSAPIKey)
+	}
+	resp, err := h.httpClient.Do(req)
+	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		h.metrics.FailedTotal.Add(1)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream SMS gateway rejected request"})
+		return
+	}
+	_ = resp.Body.Close()
 
 	h.metrics.ProcessedTotal.Add(1)
 	h.metrics.SentTotal.Add(1)

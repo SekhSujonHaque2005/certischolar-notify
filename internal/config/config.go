@@ -16,12 +16,14 @@ type Config struct {
 	CoreInternalURL     string
 	InternalEngineSecret string
 
-	StreamName    string
-	ConsumerGroup string
-	ConsumerName  string
-	DelayedZSet   string
-	DLQStream     string
-	KeyPrefix     string
+	StreamName      string
+	ConsumerGroup   string
+	ConsumerName    string
+	DelayedZSet     string
+	StatusRetryZSet string
+	DLQStream       string
+	ReconcileStream string
+	KeyPrefix       string
 
 	Concurrency           int
 	MaxRetries            int
@@ -32,6 +34,7 @@ type Config struct {
 	StreamBlockDuration   time.Duration
 	AutoclaimInterval     time.Duration
 	SchedulerPollInterval time.Duration
+	OutboxReplayInterval  time.Duration
 
 	BrevoAPIKey      string
 	BrevoSenderEmail string
@@ -49,8 +52,10 @@ type Config struct {
 	ResendFromName  string
 	ResendBaseURL   string
 
-	SMSWebhookURL string
-	SMSAPIKey     string
+	SMSWebhookURL     string
+	SMSAPIKey         string
+	SMSSimulate       bool
+	RequireSMSGateway bool
 }
 
 // Load reads configuration from environment variables (and optional .env in cwd)
@@ -77,12 +82,14 @@ func Load() (*Config, error) {
 		CoreInternalURL:      strings.TrimRight(getEnv("CORE_INTERNAL_URL", getEnv("DJANGO_API_URL", "http://localhost:8000")), "/"),
 		InternalEngineSecret: strings.TrimSpace(getEnv("INTERNAL_ENGINE_SECRET", getEnv("CORE_INTERNAL_SECRET", ""))),
 
-		StreamName:    getEnv("STREAM_NAME", "certischolar:notify:dispatch"),
-		ConsumerGroup: getEnv("CONSUMER_GROUP", "certischolar-notify-workers"),
-		ConsumerName:  getEnv("CONSUMER_NAME", "notify-"+hostname),
-		DelayedZSet:   getEnv("DELAYED_ZSET", "certischolar:notify:delayed"),
-		DLQStream:     getEnv("DLQ_STREAM", "certischolar:notify:dlq"),
-		KeyPrefix:     strings.TrimRight(getEnv("KEY_PREFIX", "certischolar:notify"), ":"),
+		StreamName:      getEnv("STREAM_NAME", "certischolar:notify:dispatch"),
+		ConsumerGroup:   getEnv("CONSUMER_GROUP", "certischolar-notify-workers"),
+		ConsumerName:    getEnv("CONSUMER_NAME", "notify-"+hostname),
+		DelayedZSet:     getEnv("DELAYED_ZSET", "certischolar:notify:delayed"),
+		StatusRetryZSet: getEnv("STATUS_RETRY_ZSET", "certischolar:notify:status_retry"),
+		DLQStream:       getEnv("DLQ_STREAM", "certischolar:notify:dlq"),
+		ReconcileStream: getEnv("RECONCILE_STREAM", "certischolar:notify:reconcile"),
+		KeyPrefix:       strings.TrimRight(getEnv("KEY_PREFIX", "certischolar:notify"), ":"),
 
 		Concurrency:           getEnvInt("CONCURRENCY", 5),
 		MaxRetries:            getEnvInt("MAX_RETRIES", 5),
@@ -93,6 +100,7 @@ func Load() (*Config, error) {
 		StreamBlockDuration:   getEnvDuration("STREAM_BLOCK_DURATION", 30*time.Second),
 		AutoclaimInterval:     getEnvDuration("AUTOCLAIM_INTERVAL", 30*time.Second),
 		SchedulerPollInterval: getEnvDuration("SCHEDULER_POLL_INTERVAL", 15*time.Second),
+		OutboxReplayInterval:  getEnvDuration("OUTBOX_REPLAY_INTERVAL", 60*time.Second),
 
 		BrevoAPIKey:      strings.TrimSpace(getEnv("BREVO_API_KEY", "")),
 		BrevoSenderEmail: getFirstEnv(defaultFromEmail, "BREVO_SENDER_EMAIL", "BREVO_FROM_EMAIL"),
@@ -110,8 +118,10 @@ func Load() (*Config, error) {
 		ResendFromName:  getFirstEnv(defaultFromName, "RESEND_FROM_NAME", "RESEND_SENDER_NAME"),
 		ResendBaseURL:   strings.TrimRight(getEnv("RESEND_BASE_URL", "https://api.resend.com"), "/"),
 
-		SMSWebhookURL: strings.TrimSpace(getEnv("SMS_WEBHOOK_URL", "")),
-		SMSAPIKey:     strings.TrimSpace(getEnv("SMS_API_KEY", "")),
+		SMSWebhookURL:     strings.TrimSpace(getEnv("SMS_WEBHOOK_URL", "")),
+		SMSAPIKey:         strings.TrimSpace(getEnv("SMS_API_KEY", "")),
+		SMSSimulate:       getEnvBool("SMS_SIMULATE", false),
+		RequireSMSGateway: getEnvBool("REQUIRE_SMS_GATEWAY", false),
 	}
 
 	if cfg.Concurrency < 1 {
@@ -208,4 +218,16 @@ func getEnvDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }

@@ -74,7 +74,7 @@ func main() {
 	if rdb != nil {
 		worker = consumer.NewWorker(appCtx, rdb, cfg, disp, httpClient, reg, logger)
 		cons := consumer.NewConsumer(rdb, cfg, worker, logger)
-		sched := scheduler.New(rdb, cfg, reg, logger)
+		sched := scheduler.New(rdb, cfg, httpClient, reg, logger)
 		go cons.Start(appCtx)
 		go sched.Start(appCtx)
 	}
@@ -191,11 +191,29 @@ func newRouter(
 			reg.RedisConnected.Store(1)
 			redisState = "connected"
 		}
+		smsState := "unconfigured"
+		if cfg.SMSWebhookURL != "" {
+			smsState = "configured"
+		} else if cfg.SMSSimulate {
+			smsState = "simulated"
+		}
+		if cfg.RequireSMSGateway && smsState != "configured" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":      "degraded",
+				"redis":       redisState,
+				"sms_gateway": smsState,
+				"providers":   disp.Providers(),
+			})
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":    "ready",
-			"redis":     redisState,
-			"providers": disp.Providers(),
+			"status":      "ready",
+			"redis":       redisState,
+			"sms_gateway": smsState,
+			"providers":   disp.Providers(),
 		})
 	}
 	mux.HandleFunc("/readyz", readyHandler)

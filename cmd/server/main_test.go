@@ -86,4 +86,35 @@ func TestHTTPHandlersHealthPrivacyAndDispatch(t *testing.T) {
 	if recMetrics.Code != http.StatusOK || !strings.Contains(recMetrics.Body.String(), "certischolar_notify_sent_total 1") {
 		t.Fatalf("expected Prometheus sent_total 1, got %d %s", recMetrics.Code, recMetrics.Body.String())
 	}
+
+	// 5. SMS without SMS_WEBHOOK_URL and without SMS_SIMULATE=true fails closed 503 and exposes unconfigured readiness
+	recReady := httptest.NewRecorder()
+	router.ServeHTTP(recReady, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if !strings.Contains(recReady.Body.String(), `"sms_gateway":"unconfigured"`) {
+		t.Fatalf("expected sms_gateway unconfigured in /readyz, got %s", recReady.Body.String())
+	}
+	smsBody := `{"phone_number":"+919876543210","message":"Your application status updated."}`
+	reqSMS := httptest.NewRequest(http.MethodPost, "/v1/notifications/sms", strings.NewReader(smsBody))
+	reqSMS.Header.Set("X-Internal-Engine-Secret", "secret-123")
+	recSMS := httptest.NewRecorder()
+	router.ServeHTTP(recSMS, reqSMS)
+	if recSMS.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when SMS gateway is unconfigured, got %d %s", recSMS.Code, recSMS.Body.String())
+	}
+
+	// 6. Explicit SMSSimulate=true returns explicit SIMULATED status and separate counter
+	cfg.SMSSimulate = true
+	reqSim := httptest.NewRequest(http.MethodPost, "/v1/notifications/sms", strings.NewReader(smsBody))
+	reqSim.Header.Set("X-Internal-Engine-Secret", "secret-123")
+	recSim := httptest.NewRecorder()
+	router.ServeHTTP(recSim, reqSim)
+	if recSim.Code != http.StatusAccepted || !strings.Contains(recSim.Body.String(), `"status":"SIMULATED"`) {
+		t.Fatalf("expected 202 SIMULATED when SMSSimulate=true, got %d %s", recSim.Code, recSim.Body.String())
+	}
+	recMetrics2 := httptest.NewRecorder()
+	router.ServeHTTP(recMetrics2, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(recMetrics2.Body.String(), "certischolar_notify_sms_simulated_total 1") ||
+		!strings.Contains(recMetrics2.Body.String(), "certischolar_notify_sent_total 1") {
+		t.Fatalf("expected sms_simulated_total 1 and sent_total still 1, got %s", recMetrics2.Body.String())
+	}
 }
