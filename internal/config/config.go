@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"strconv"
@@ -52,8 +53,11 @@ type Config struct {
 	SMSAPIKey     string
 }
 
-// Load reads configuration from environment variables with Upstash-safe defaults.
+// Load reads configuration from environment variables (and optional .env in cwd)
+// with Upstash-safe defaults.
 func Load() (*Config, error) {
+	loadDotEnv(".env")
+
 	port := getEnv("PORT", "")
 	if port == "" {
 		port = getEnv("HTTP_PORT", "8081")
@@ -63,6 +67,9 @@ func Load() (*Config, error) {
 	if hostname == "" {
 		hostname = "worker-local"
 	}
+
+	defaultFromEmail := getEnv("FROM_EMAIL", "noreply@certischolar.company")
+	defaultFromName := getEnv("FROM_NAME", "CertiScholar")
 
 	cfg := &Config{
 		HTTPPort:             port,
@@ -88,19 +95,19 @@ func Load() (*Config, error) {
 		SchedulerPollInterval: getEnvDuration("SCHEDULER_POLL_INTERVAL", 15*time.Second),
 
 		BrevoAPIKey:      strings.TrimSpace(getEnv("BREVO_API_KEY", "")),
-		BrevoSenderEmail: getEnv("BREVO_SENDER_EMAIL", "noreply@certischolar.company"),
-		BrevoSenderName:  getEnv("BREVO_SENDER_NAME", "CertiScholar"),
+		BrevoSenderEmail: getFirstEnv(defaultFromEmail, "BREVO_SENDER_EMAIL", "BREVO_FROM_EMAIL"),
+		BrevoSenderName:  getFirstEnv(defaultFromName, "BREVO_SENDER_NAME", "BREVO_FROM_NAME"),
 		BrevoBaseURL:     strings.TrimRight(getEnv("BREVO_BASE_URL", "https://api.brevo.com/v3"), "/"),
 
 		MailjetAPIKey:      strings.TrimSpace(getEnv("MAILJET_API_KEY", "")),
 		MailjetSecretKey:   strings.TrimSpace(getEnv("MAILJET_SECRET_KEY", "")),
-		MailjetSenderEmail: getEnv("MAILJET_SENDER_EMAIL", "noreply@certischolar.company"),
-		MailjetSenderName:  getEnv("MAILJET_SENDER_NAME", "CertiScholar"),
+		MailjetSenderEmail: getFirstEnv(defaultFromEmail, "MAILJET_SENDER_EMAIL", "MAILJET_FROM_EMAIL"),
+		MailjetSenderName:  getFirstEnv(defaultFromName, "MAILJET_SENDER_NAME", "MAILJET_FROM_NAME"),
 		MailjetBaseURL:     strings.TrimRight(getEnv("MAILJET_BASE_URL", "https://api.mailjet.com/v3.1"), "/"),
 
 		ResendAPIKey:    strings.TrimSpace(getEnv("RESEND_API_KEY", "")),
-		ResendFromEmail: getEnv("RESEND_FROM_EMAIL", "noreply@certischolar.company"),
-		ResendFromName:  getEnv("RESEND_FROM_NAME", "CertiScholar"),
+		ResendFromEmail: getFirstEnv(defaultFromEmail, "RESEND_FROM_EMAIL", "RESEND_SENDER_EMAIL"),
+		ResendFromName:  getFirstEnv(defaultFromName, "RESEND_FROM_NAME", "RESEND_SENDER_NAME"),
 		ResendBaseURL:   strings.TrimRight(getEnv("RESEND_BASE_URL", "https://api.resend.com"), "/"),
 
 		SMSWebhookURL: strings.TrimSpace(getEnv("SMS_WEBHOOK_URL", "")),
@@ -135,6 +142,41 @@ func (c *Config) LockKey(outboxID string) string {
 // QuotaKey returns the daily exhaustion short-circuit key for a provider.
 func (c *Config) QuotaKey(providerName string) string {
 	return c.KeyPrefix + ":exhausted:" + providerName
+}
+
+func getFirstEnv(fallback string, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return fallback
+}
+
+func loadDotEnv(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if k != "" && os.Getenv(k) == "" {
+			_ = os.Setenv(k, v)
+		}
+	}
+	_ = scanner.Err()
 }
 
 func getEnv(key, fallback string) string {
