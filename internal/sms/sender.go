@@ -1,46 +1,130 @@
 package sms
 
 import (
+	"bytes"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
-	"time"
+	"strings"
+
+	"github.com/certischolar/certischolar-notifications/internal/config"
+	"github.com/certischolar/certischolar-notifications/internal/email"
+	"github.com/certischolar/certischolar-notifications/internal/metrics"
+	"github.com/certischolar/certischolar-notifications/internal/privacy"
+	"github.com/google/uuid"
 )
 
-type SMSRequest struct {
-	PhoneNumber string `json:"phone_number"`
-	Message     string `json:"message"`
-	Priority    string `json:"priority"` // "HIGH" | "NORMAL"
+// DispatchPayload represents an instant SMS notification payload.
+type DispatchPayload struct {
+	PhoneNumber    string `json:"phone_number"`
+	Message        string `json:"message"`
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
-type SMSResponse struct {
-	SMSID     string `json:"sms_id"`
-	Status    string `json:"status"`
-	Delivered bool   `json:"delivered"`
+// Handler sends instant SMS notifications via an optional HTTP gateway webhook
+// with strict SRS FR-10.1 redaction and validation.
+type Handler struct {
+	cfg        *config.Config
+	httpClient *http.Client
+	metrics    *metrics.Registry
+	logger     *slog.Logger
 }
 
-type Service struct{}
-
-func NewService() *Service {
-	return &Service{}
+// NewHandler constructs an SMS HTTP handler.
+func NewHandler(cfg *config.Config, httpClient *http.Client, reg *metrics.Registry, logger *slog.Logger) *Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	if reg == nil {
+		reg = metrics.NewRegistry()
+	}
+	return &Handler{
+		cfg:        cfg,
+		httpClient: httpClient,
+		metrics:    reg,
+		logger:     logger,
+	}
 }
 
-func (s *Service) HandleSendSMS(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	var req SMSRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": "invalid payload"})
+// ServeHTTP dispatches an SMS alert with SRS FR-10.1 privacy validation.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	if !email.AuthorizedInternal(h.cfg, r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized internal dispatch caller"})
 		return
 	}
 
-	smsID := "sms_" + time.Now().Format("20060102150405000")
-	log.Printf("[SMS] Dispatched alert to %s (ID: %s)", req.PhoneNumber, smsID)
+	var payload DispatchPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON SMS payload"})
+		return
+	}
+	payload.PhoneNumber = strings.TrimSpace(payload.PhoneNumber)
+	payload.Message = strings.TrimSpace(payload.Message)
+	if payload.PhoneNumber == "" || payload.Message == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "phone_number and message are required"})
+		return
+	}
 
-	w.WriteHeader(http.StatusAccepted)
-	json.NewEncoder(w).Encode(SMSResponse{
-		SMSID:     smsID,
-		Status:    "SENT_TO_GATEWAY",
-		Delivered: true,
+	if err := privacy.ValidateOutboundContent(payload.Message); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
+
+	idemKey := strings.TrimSpace(payload.IdempotencyKey)
+	if idemKey == "" {
+		idemKey = uuid.NewString()
+	}
+
+	if h.cfg.SMSWebhookURL != "" {
+		bodyBytes, _ := json.Marshal(map[string]string{
+			"phone_number":    payload.PhoneNumber,
+			"message":         payload.Message,
+			"idempotency_key": idemKey,
+		})
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.cfg.SMSWebhookURL, bytes.NewReader(bodyBytes))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed building SMS request"})
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if h.cfg.SMSAPIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+h.cfg.SMSAPIKey)
+		}
+		resp, err := h.httpClient.Do(req)
+		if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			h.metrics.FailedTotal.Add(1)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream SMS gateway rejected request"})
+			return
+		}
+		_ = resp.Body.Close()
+	} else {
+		h.logger.Info("SMS gateway URL not configured; logged simulated dispatch",
+			"idempotency_key", idemKey,
+			"recipient", privacy.MaskRecipient(payload.PhoneNumber),
+		)
+	}
+
+	h.metrics.ProcessedTotal.Add(1)
+	h.metrics.SentTotal.Add(1)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":          "SENT_TO_GATEWAY",
+		"channel":         "SMS",
+		"idempotency_key": idemKey,
 	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(body)
 }

@@ -2,75 +2,214 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/certischolar/certischolar-notifications/internal/config"
+	"github.com/certischolar/certischolar-notifications/internal/consumer"
+	"github.com/certischolar/certischolar-notifications/internal/dispatcher"
 	"github.com/certischolar/certischolar-notifications/internal/email"
+	"github.com/certischolar/certischolar-notifications/internal/metrics"
+	"github.com/certischolar/certischolar-notifications/internal/scheduler"
 	"github.com/certischolar/certischolar-notifications/internal/sms"
+	"github.com/certischolar/certischolar-notifications/providers"
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8081"
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	cfg, err := config.Load()
+	if err != nil {
+		logger.Error("failed loading configuration", "error", err)
+		os.Exit(1)
 	}
 
-	mux := http.NewServeMux()
+	httpClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 25,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
 
-	// Probes
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{
-			"status":    "UP",
-			"service":   "certischolar-notifications",
-			"timestamp": time.Now().UTC().Format(time.RFC3339),
-		})
-	})
+	reg := metrics.NewRegistry()
+	var rdb *redis.Client
+	if cfg.RedisURL != "" {
+		rdb, err = connectRedis(cfg)
+		if err != nil {
+			logger.Error("failed connecting to Redis", "error", err)
+			os.Exit(1)
+		}
+		reg.RedisConnected.Store(1)
+		defer rdb.Close()
 
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]bool{"ready": true})
-	})
+		ctxInit, cancelInit := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := rdb.XGroupCreateMkStream(ctxInit, cfg.StreamName, cfg.ConsumerGroup, "0").Err(); err != nil &&
+			!strings.Contains(err.Error(), "BUSYGROUP") {
+			logger.Error("failed creating consumer group", "stream", cfg.StreamName, "group", cfg.ConsumerGroup, "error", err)
+			cancelInit()
+			os.Exit(1)
+		}
+		cancelInit()
+	} else {
+		logger.Warn("REDIS_URL not set; running in HTTP-only dispatch mode (stream worker disabled)")
+	}
 
-	// Dispatcher endpoints
-	emailService := email.NewService()
-	smsService := sms.NewService()
+	provs := buildProviders(cfg, httpClient, logger)
+	disp := dispatcher.New(provs, rdb, cfg, logger)
 
-	mux.HandleFunc("POST /v1/notifications/email", emailService.HandleSendEmail)
-	mux.HandleFunc("POST /v1/notifications/sms", smsService.HandleSendSMS)
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
 
-	server := &http.Server{
-		Addr:         ":" + port,
-		Handler:      mux,
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  120 * time.Second,
+	var worker *consumer.Worker
+	if rdb != nil {
+		worker = consumer.NewWorker(appCtx, rdb, cfg, disp, httpClient, reg, logger)
+		cons := consumer.NewConsumer(rdb, cfg, worker, logger)
+		sched := scheduler.New(rdb, cfg, reg, logger)
+		go cons.Start(appCtx)
+		go sched.Start(appCtx)
+	}
+
+	mux := newRouter(cfg, rdb, disp, httpClient, reg, logger)
+	srv := &http.Server{
+		Addr:              ":" + cfg.HTTPPort,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	go func() {
-		log.Printf("[CertiScholar-Notifications] Service listening on :%s", port)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server listen error: %v", err)
+		logger.Info("certischolar-notifications listening",
+			"port", cfg.HTTPPort,
+			"providers", disp.Providers(),
+			"redis_stream_enabled", rdb != nil,
+		)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("HTTP server crashed", "error", err)
+			os.Exit(1)
 		}
 	}()
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	sig := <-sigCh
+	logger.Info("shutting down gracefully", "signal", sig.String())
 
-	log.Println("[CertiScholar-Notifications] Graceful shutdown initiated...")
+	shutCtx, cancelShut := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelShut()
+	_ = srv.Shutdown(shutCtx)
+
+	cancelApp()
+	if worker != nil {
+		worker.Close()
+	}
+	logger.Info("certischolar-notifications shutdown complete")
+}
+
+func connectRedis(cfg *config.Config) (*redis.Client, error) {
+	opts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(strings.ToLower(cfg.RedisURL), "rediss://") && opts.TLSConfig == nil {
+		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	opts.ReadTimeout = cfg.StreamBlockDuration + 10*time.Second
+	opts.WriteTimeout = 5 * time.Second
+
+	rdb := redis.NewClient(opts)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	if err := server.Shutdown(ctx); err != nil {
-		log.Printf("Server shutdown error: %v", err)
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		return nil, err
 	}
-	log.Println("[CertiScholar-Notifications] Service stopped cleanly.")
+	return rdb, nil
+}
+
+func buildProviders(cfg *config.Config, client *http.Client, logger *slog.Logger) []providers.EmailProvider {
+	var out []providers.EmailProvider
+	if cfg.BrevoAPIKey != "" {
+		out = append(out, providers.NewBrevoProvider(cfg.BrevoAPIKey, cfg.BrevoSenderEmail, cfg.BrevoSenderName, cfg.BrevoBaseURL, client))
+	}
+	if cfg.MailjetAPIKey != "" && cfg.MailjetSecretKey != "" {
+		out = append(out, providers.NewMailjetProvider(cfg.MailjetAPIKey, cfg.MailjetSecretKey, cfg.MailjetSenderEmail, cfg.MailjetSenderName, cfg.MailjetBaseURL, client))
+	}
+	if cfg.ResendAPIKey != "" {
+		out = append(out, providers.NewResendProvider(cfg.ResendAPIKey, cfg.ResendFromEmail, cfg.ResendFromName, cfg.ResendBaseURL, client))
+	}
+	if len(out) == 0 {
+		logger.Warn("no email provider API keys configured; outbound email dispatch will fail until keys are set")
+	}
+	return out
+}
+
+func newRouter(
+	cfg *config.Config,
+	rdb *redis.Client,
+	disp *dispatcher.Dispatcher,
+	httpClient *http.Client,
+	reg *metrics.Registry,
+	logger *slog.Logger,
+) http.Handler {
+	mux := http.NewServeMux()
+
+	liveHandler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":  "alive",
+			"service": "certischolar-notifications",
+			"srs_ref": "CS-SRS-002-FR10.1",
+		})
+	}
+	mux.HandleFunc("/healthz", liveHandler)
+	mux.HandleFunc("/health/live", liveHandler)
+
+	readyHandler := func(w http.ResponseWriter, r *http.Request) {
+		redisState := "disabled"
+		if rdb != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			err := rdb.Ping(ctx).Err()
+			cancel()
+			if err != nil {
+				reg.RedisConnected.Store(0)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "degraded",
+					"redis":  "disconnected",
+				})
+				return
+			}
+			reg.RedisConnected.Store(1)
+			redisState = "connected"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":    "ready",
+			"redis":     redisState,
+			"providers": disp.Providers(),
+		})
+	}
+	mux.HandleFunc("/readyz", readyHandler)
+	mux.HandleFunc("/health/ready", readyHandler)
+
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		reg.WritePrometheus(w)
+	})
+
+	emailH := email.NewHandler(cfg, rdb, disp, reg, logger)
+	smsH := sms.NewHandler(cfg, httpClient, reg, logger)
+	mux.Handle("/v1/notifications/email", emailH)
+	mux.Handle("/v1/notifications/sms", smsH)
+
+	return mux
 }
