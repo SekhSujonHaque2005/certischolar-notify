@@ -5,14 +5,18 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 
+	"github.com/certischolar/certischolar-notifications/internal/api"
 	"github.com/certischolar/certischolar-notifications/internal/config"
 	"github.com/certischolar/certischolar-notifications/internal/email"
 	"github.com/certischolar/certischolar-notifications/internal/metrics"
 	"github.com/certischolar/certischolar-notifications/internal/privacy"
 	"github.com/google/uuid"
 )
+
+var phoneNumber = regexp.MustCompile(`^\+[1-9][0-9]{7,14}$`)
 
 // DispatchPayload represents an instant SMS notification payload.
 type DispatchPayload struct {
@@ -52,6 +56,7 @@ func NewHandler(cfg *config.Config, httpClient *http.Client, reg *metrics.Regist
 // ServeHTTP dispatches an SMS alert with SRS FR-10.1 privacy validation.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
@@ -61,14 +66,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var payload DispatchPayload
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&payload); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON SMS payload"})
+	if status, msg := api.DecodeJSON(w, r, 64<<10, &payload); status != 0 {
+		writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
 	payload.PhoneNumber = strings.TrimSpace(payload.PhoneNumber)
 	payload.Message = strings.TrimSpace(payload.Message)
-	if payload.PhoneNumber == "" || payload.Message == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "phone_number and message are required"})
+	if !phoneNumber.MatchString(payload.PhoneNumber) || len(payload.Message) == 0 || len(payload.Message) > 2048 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Use an international phone number and a message of at most 2048 bytes"})
 		return
 	}
 
@@ -78,15 +83,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	idemKey := strings.TrimSpace(payload.IdempotencyKey)
-	if idemKey == "" {
-		idemKey = uuid.NewString()
-	}
 
 	if h.cfg.SMSWebhookURL == "" {
 		if !h.cfg.SMSSimulate {
 			h.metrics.FailedTotal.Add(1)
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "SMS gateway is not configured"})
 			return
+		}
+		if idemKey == "" {
+			idemKey = uuid.NewString()
 		}
 		h.logger.Warn("SMS dispatched in explicit simulation mode (no external SMS sent)",
 			"idempotency_key", idemKey,
@@ -103,6 +108,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if idemKey == "" || len(idemKey) > 128 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "idempotency_key is required and must be at most 128 bytes"})
+		return
+	}
+
 	bodyBytes, _ := json.Marshal(map[string]string{
 		"phone_number":    payload.PhoneNumber,
 		"message":         payload.Message,
@@ -114,6 +124,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", idemKey)
 	if h.cfg.SMSAPIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+h.cfg.SMSAPIKey)
 	}

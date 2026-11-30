@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -60,5 +61,23 @@ func TestAllEmailProviders(t *testing.T) {
 	msgID, err = rs.Send(ctx, "outbox-3", "student@lpu.in", "Passport", "<p>Hi</p>")
 	if err != nil || msgID != "re_abc123" {
 		t.Fatalf("resend send failed: id=%q err=%v", msgID, err)
+	}
+}
+
+func TestProviderSuccessWithoutReceiptIsUncertain(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	for _, provider := range []EmailProvider{
+		NewBrevoProvider("test", "sender@example.test", "", server.URL, server.Client()),
+		NewMailjetProvider("test", "secret", "sender@example.test", "", server.URL, server.Client()),
+		NewResendProvider("test", "sender@example.test", "", server.URL, server.Client()),
+	} {
+		id, err := provider.Send(context.Background(), "test-outbox", "student@example.test", "Hello", "<p>Hello</p>")
+		if id != "" || !errors.Is(err, errMissingProviderReceipt) {
+			t.Errorf("%s returned receipt %q and error %v", provider.Name(), id, err)
+		}
 	}
 }

@@ -37,46 +37,67 @@ func TestLuaAtomicScripts(t *testing.T) {
 		t.Fatalf("xreadgroup: %v", err)
 	}
 
-	// Not processed yet -> AckIfAccepted returns 0.
-	res, err := AckIfAcceptedLua.Run(ctx, rdb, []string{stream, processedKey, lockKey}, group, msgID).Int()
-	if err != nil || res != 0 {
-		t.Fatalf("expected AckIfAccepted=0, got res=%d err=%v", res, err)
+	const owner = "test-owner"
+	status := "certischolar:notify:status_retry"
+	active := processedKey + ":send"
+	attempt := processedKey + ":attempt"
+	keys := []string{stream, processedKey, lockKey, attempt}
+	if res, err := AcquireDispatchLua.Run(ctx, rdb, keys, group, msgID, owner, time.Minute.Milliseconds(), 0).Int(); err != nil || res != 1 {
+		t.Fatalf("dispatch lock: %d, %v", res, err)
+	}
+	if res, err := BeginProviderSendLua.Run(ctx, rdb, []string{lockKey, active, status}, owner, 3600, 1, "in_flight").Int(); err != nil || res != 1 {
+		t.Fatalf("provider intent: %d, %v", res, err)
+	}
+	if res, err := CompleteLua.Run(ctx, rdb, []string{stream, processedKey, lockKey, active, attempt, status},
+		group, msgID, "old-owner", "accepted", 3600, 1, "accepted").Int(); err != nil || res != 0 {
+		t.Fatalf("stale lock owner committed a result: %d, %v", res, err)
+	}
+	if res, err := CompleteLua.Run(ctx, rdb, []string{stream, processedKey, lockKey, active, attempt, status},
+		group, msgID, owner, "accepted", 3600, 1, "accepted").Int(); err != nil || res != 1 {
+		t.Fatalf("accepted commit: %d, %v", res, err)
+	}
+	if res, err := AcquireDispatchLua.Run(ctx, rdb, keys, group, msgID, owner, time.Minute.Milliseconds(), 0).Int(); err != nil || res != 2 {
+		t.Fatalf("duplicate should be acknowledged: %d, %v", res, err)
+	}
+	if mr.Exists(lockKey) || mr.Exists(active) {
+		t.Fatal("completed dispatch should release lock and provider intent")
+	}
+	pending, err := rdb.XPending(ctx, stream, group).Result()
+	if err != nil || pending.Count != 0 {
+		t.Fatalf("dispatch acknowledgment: %v, %v", pending, err)
+	}
+	if _, err := rdb.ZScore(ctx, status, "accepted").Result(); err != nil {
+		t.Fatalf("acknowledged dispatch lost core status: %v", err)
+	}
+	if err := rdb.ZRem(ctx, status, "in_flight").Err(); err != nil {
+		t.Fatal(err)
 	}
 
-	// Mark success -> processedKey exists & AckIfAccepted returns 1 on replay.
-	if err := rdb.Set(ctx, lockKey, "1", time.Minute).Err(); err != nil {
-		t.Fatalf("set lock: %v", err)
-	}
-	if err := SuccessLua.Run(ctx, rdb, []string{stream, processedKey, lockKey}, group, msgID, 3600).Err(); err != nil {
-		t.Fatalf("SuccessLua: %v", err)
-	}
-	if mr.Exists(lockKey) {
-		t.Fatal("expected lockKey deleted by SuccessLua")
-	}
-	res, err = AckIfAcceptedLua.Run(ctx, rdb, []string{stream, processedKey, lockKey}, group, msgID).Int()
-	if err != nil || res != 1 {
-		t.Fatalf("expected AckIfAccepted=1 after success, got res=%d err=%v", res, err)
-	}
-
-	// Delayed pop pops due items atomically and leaves future items intact.
 	now := time.Now().Unix()
-	rdb.ZAdd(ctx, delayed, redis.Z{Score: float64(now - 5), Member: `{"outbox_id":"due-1"}`})
-	rdb.ZAdd(ctx, delayed, redis.Z{Score: float64(now + 60), Member: `{"outbox_id":"future-1"}`})
-
-	popped, err := DelayedPopLua.Run(ctx, rdb, []string{delayed}, now, 10).StringSlice()
-	if err != nil || len(popped) != 1 || popped[0] != `{"outbox_id":"due-1"}` {
-		t.Fatalf("unexpected DelayedPopLua result: %v err=%v", popped, err)
+	raw, err := ClaimStatusLua.Run(ctx, rdb, []string{status}, now, now+30).Text()
+	if err != nil || raw != "accepted" {
+		t.Fatalf("lease accepted status: %q, %v", raw, err)
+	}
+	// Another scheduler recovers after the original lease expires.
+	raw, err = ClaimStatusLua.Run(ctx, rdb, []string{status}, now+31, now+61).Text()
+	if err != nil || raw != "accepted" {
+		t.Fatalf("recover status queue: %q, %v", raw, err)
+	}
+	if res, err := FinishStatusLua.Run(ctx, rdb, []string{status}, "accepted", now, "", 0).Int(); err != nil || res != 0 {
+		t.Fatalf("stale scheduler acknowledged a status: %d, %v", res, err)
 	}
 
-	// DLQ records message in DLQ stream and marks processed key as dead_lettered.
-	msg2, _ := rdb.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{"outbox_id": "job-2"}}).Result()
-	_, _ = rdb.XReadGroup(ctx, &redis.XReadGroupArgs{Group: group, Consumer: "w1", Streams: []string{stream, ">"}, Count: 1}).Result()
-	err = DlqLua.Run(ctx, rdb, []string{stream, dlq, "certischolar:notify:processed:job-2", "certischolar:notify:lock:job-2"},
-		group, msg2, "job-2", "permanent 400", "5", now, 3600).Err()
-	if err != nil {
-		t.Fatalf("DlqLua: %v", err)
+	if err := rdb.ZAdd(ctx, delayed, redis.Z{Score: float64(now - 5), Member: "test-retry"}).Err(); err != nil {
+		t.Fatal(err)
 	}
-	if n, _ := rdb.XLen(ctx, dlq).Result(); n != 1 {
-		t.Fatalf("expected 1 entry in dlq stream, got %d", n)
+	// Redis errors during XADD must leave the delayed item ready for another try.
+	if err := rdb.Set(ctx, dlq, "wrong-key-type", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteDelayedLua.Run(ctx, rdb, []string{delayed, dlq}, "test-retry", now, "outbox_id", "job-2").Err(); err == nil {
+		t.Fatal("promotion should fail when destination is not a stream")
+	}
+	if _, err := rdb.ZScore(ctx, delayed, "test-retry").Result(); err != nil {
+		t.Fatalf("retry was lost after failed promotion: %v", err)
 	}
 }

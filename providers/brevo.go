@@ -71,8 +71,8 @@ func (b *BrevoProvider) Send(ctx context.Context, outboxID, to, subject, htmlBod
 	var parsed struct {
 		MessageID string `json:"messageId"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", nil
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.MessageID == "" {
+		return "", errMissingProviderReceipt
 	}
 	return parsed.MessageID, nil
 }

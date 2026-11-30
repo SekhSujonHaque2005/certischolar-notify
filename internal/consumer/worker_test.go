@@ -18,14 +18,13 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-func TestWorkerHydratesSecretDispatchesAndNotifiesCore(t *testing.T) {
+func TestWorkerHydratesSecretAndPersistsCoreStatus(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	var mu sync.Mutex
-	var statuses []string
 	var deliveredBody string
 
 	coreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,13 +37,6 @@ func TestWorkerHydratesSecretDispatchesAndNotifiesCore(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "published", "is_terminal": false})
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/secret/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"secret": "482913"})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/status/"):
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			statuses = append(statuses, body["status"].(string))
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -69,7 +61,9 @@ func TestWorkerHydratesSecretDispatchesAndNotifiesCore(t *testing.T) {
 		ConsumerGroup:        "certischolar-notify-workers",
 		ConsumerName:         "worker-test",
 		DelayedZSet:          "certischolar:notify:delayed",
+		StatusRetryZSet:      "certischolar:notify:status_retry",
 		DLQStream:            "certischolar:notify:dlq",
+		ReconcileStream:      "certischolar:notify:reconcile",
 		KeyPrefix:            "certischolar:notify",
 		Concurrency:          2,
 		MaxRetries:           3,
@@ -105,19 +99,19 @@ func TestWorkerHydratesSecretDispatchesAndNotifiesCore(t *testing.T) {
 	brevo := providers.NewBrevoProvider("key", "noreply@certischolar.company", "CertiScholar", brevoSrv.URL, brevoSrv.Client())
 	reg := metrics.NewRegistry()
 	disp := dispatcher.New([]providers.EmailProvider{brevo}, rdb, cfg, nil)
-	worker := NewWorker(ctx, rdb, cfg, disp, coreSrv.Client(), reg, nil)
+	worker := NewWorker(rdb, cfg, disp, coreSrv.Client(), reg, nil)
 
 	worker.ProcessMessage(ctx, streams[0].Messages[0])
-	cancel()
-	worker.Close()
 
 	mu.Lock()
-	defer mu.Unlock()
-	if !strings.Contains(deliveredBody, "482913") || strings.Contains(deliveredBody, "{{OTP_PLACEHOLDER}}") {
-		t.Fatalf("expected hydrated OTP in delivered HTML, got %q", deliveredBody)
+	body := deliveredBody
+	mu.Unlock()
+	if !strings.Contains(body, "482913") || strings.Contains(body, "{{OTP_PLACEHOLDER}}") {
+		t.Fatalf("expected hydrated OTP in delivered HTML, got %q", body)
 	}
-	if len(statuses) < 2 || statuses[len(statuses)-1] != "accepted" {
-		t.Fatalf("expected core status notifications ending in accepted, got %v", statuses)
+	queued, err := rdb.ZRange(ctx, cfg.StatusRetryZSet, 0, -1).Result()
+	if err != nil || !strings.Contains(strings.Join(queued, " "), `"status":"accepted"`) {
+		t.Fatalf("expected an accepted status in Redis, got %v (err=%v)", queued, err)
 	}
 	if reg.SentTotal.Load() != 1 {
 		t.Fatalf("expected SentTotal=1, got %d", reg.SentTotal.Load())
@@ -125,6 +119,25 @@ func TestWorkerHydratesSecretDispatchesAndNotifiesCore(t *testing.T) {
 	pending, _ := rdb.XPending(context.Background(), cfg.StreamName, cfg.ConsumerGroup).Result()
 	if pending.Count != 0 {
 		t.Fatalf("expected 0 pending messages after ack of %s, got %d", msgID, pending.Count)
+	}
+
+	const interrupted = "33333333-3333-3333-3333-333333333333"
+	if err := rdb.Set(ctx, worker.jobKeys(delivery{outboxID: interrupted}).inFlight, "interrupted-worker", time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = rdb.XAdd(ctx, &redis.XAddArgs{Stream: cfg.StreamName, Values: map[string]any{"outbox_id": interrupted}}).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams, err = rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+		Group: cfg.ConsumerGroup, Consumer: cfg.ConsumerName, Streams: []string{cfg.StreamName, ">"}, Count: 1,
+	}).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.ProcessMessage(ctx, streams[0].Messages[0])
+	if n, err := rdb.XLen(ctx, cfg.ReconcileStream).Result(); err != nil || n != 1 || reg.ProcessedTotal.Load() != 1 {
+		t.Fatalf("interrupted send should move to reconciliation without resending, len=%d err=%v", n, err)
 	}
 }
 
@@ -169,7 +182,7 @@ func TestAmbiguousTimeoutHaltsWithoutRetryAndQueuesStatusRetryOnCoreOutage(t *te
 		MaxRetries:           5,
 		BatchSize:            5,
 		DispatchLockTTL:      15 * time.Second,
-		HTTPWriteTimeout:     40 * time.Millisecond,
+		HTTPWriteTimeout:     4 * time.Second,
 		RedisPersistTimeout:  3 * time.Second,
 	}
 
@@ -193,14 +206,14 @@ func TestAmbiguousTimeoutHaltsWithoutRetryAndQueuesStatusRetryOnCoreOutage(t *te
 		t.Fatalf("xreadgroup: %v", err)
 	}
 
-	brevo := providers.NewBrevoProvider("key", "noreply@certischolar.company", "CertiScholar", slowBrevo.URL, slowBrevo.Client())
+	providerClient := slowBrevo.Client()
+	providerClient.Timeout = 20 * time.Millisecond
+	brevo := providers.NewBrevoProvider("key", "noreply@certischolar.company", "CertiScholar", slowBrevo.URL, providerClient)
 	reg := metrics.NewRegistry()
 	disp := dispatcher.New([]providers.EmailProvider{brevo}, rdb, cfg, nil)
-	worker := NewWorker(ctx, rdb, cfg, disp, coreSrv.Client(), reg, nil)
+	worker := NewWorker(rdb, cfg, disp, coreSrv.Client(), reg, nil)
 
 	worker.ProcessMessage(ctx, streams[0].Messages[0])
-	cancel()
-	worker.Close()
 
 	if delayedCount, _ := rdb.ZCard(context.Background(), cfg.DelayedZSet).Result(); delayedCount != 0 {
 		t.Fatalf("expected 0 blind retries scheduled on ambiguous timeout, got %d", delayedCount)

@@ -2,81 +2,104 @@ package lua
 
 import "github.com/redis/go-redis/v9"
 
-// AckIfAcceptedLua returns 1 and ACKs/removes the lock if the outbox ID was already completed,
-// guaranteeing fast idempotency without double-sending.
-// KEYS[1]=streamName, KEYS[2]=processedKey, KEYS[3]=lockKey
-// ARGV[1]=groupName, ARGV[2]=messageID
-var AckIfAcceptedLua = redis.NewScript(`
-if redis.call("EXISTS", KEYS[2]) == 1 then
+// QueueEmailLua binds an HTTP command ID to its payload and enqueues it once.
+var QueueEmailLua = redis.NewScript(`
+local fingerprint = redis.call("GET", KEYS[1])
+if fingerprint then
+	if fingerprint == ARGV[1] then return 2 end
+	return 0
+end
+redis.call("XADD", KEYS[2], "*", unpack(ARGV, 3))
+redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+return 1
+`)
+
+// AcquireDispatchLua acknowledges terminal and superseded entries, or claims their job lock.
+var AcquireDispatchLua = redis.NewScript(`
+local expected = redis.call("GET", KEYS[4])
+if redis.call("EXISTS", KEYS[2]) == 1 or (expected and tonumber(expected) > tonumber(ARGV[5])) then
 	redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
-	redis.call("DEL", KEYS[3])
+	return 2
+end
+if redis.call("SET", KEYS[3], ARGV[3], "PX", ARGV[4], "NX") then
 	return 1
 end
 return 0
 `)
 
-// SuccessLua atomically marks an outbox item processed (30d TTL), ACKs the stream entry,
-// and releases the distributed lock.
-// KEYS[1]=streamName, KEYS[2]=processedKey, KEYS[3]=lockKey
-// ARGV[1]=groupName, ARGV[2]=messageID, ARGV[3]=ttlSeconds
-var SuccessLua = redis.NewScript(`
-redis.call("SET", KEYS[2], "accepted", "EX", tonumber(ARGV[3]))
-redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
-redis.call("DEL", KEYS[3])
+// BeginProviderSendLua durably records that a provider call may occur. Only the
+// current lock owner can start one, and an uncertain attempt survives its lock.
+var BeginProviderSendLua = redis.NewScript(`
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+if not redis.call("SET", KEYS[2], ARGV[1], "EX", ARGV[2], "NX") then return 0 end
+redis.call("ZADD", KEYS[3], ARGV[3], ARGV[4])
 return 1
 `)
 
-// RetryAndAckLua atomically schedules a future retry payload in the delayed ZSET,
-// ACKs the current stream message, and releases the distributed lock.
-// KEYS[1]=streamName, KEYS[2]=delayedZSet, KEYS[3]=lockKey
-// ARGV[1]=groupName, ARGV[2]=messageID, ARGV[3]=nextRetryUnixSeconds, ARGV[4]=serializedJobPayload
+// CompleteLua persists Core's status with the dispatch acknowledgment. A
+// terminal status already known to Core can be acknowledged without a callback.
+var CompleteLua = redis.NewScript(`
+if redis.call("GET", KEYS[3]) ~= ARGV[3] then return 0 end
+if ARGV[7] ~= "" then redis.call("ZADD", KEYS[6], ARGV[6], ARGV[7]) end
+redis.call("SET", KEYS[2], ARGV[4], "EX", ARGV[5])
+redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+redis.call("DEL", KEYS[3], KEYS[4], KEYS[5])
+return 1
+`)
+
+// RetryAndAckLua persists the next attempt and its Core status before acknowledging
+// the old stream entry, so a replay of an older entry cannot bypass the delay.
 var RetryAndAckLua = redis.NewScript(`
-redis.call("ZADD", KEYS[2], tonumber(ARGV[3]), ARGV[4])
+if redis.call("GET", KEYS[3]) ~= ARGV[3] then return 0 end
+redis.call("ZADD", KEYS[6], ARGV[8], ARGV[9])
+redis.call("ZADD", KEYS[2], ARGV[4], ARGV[5])
+redis.call("SET", KEYS[5], ARGV[6], "EX", ARGV[7])
 redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
-redis.call("DEL", KEYS[3])
+redis.call("DEL", KEYS[3], KEYS[4])
 return 1
 `)
 
-// DlqLua atomically pushes a permanently failed message onto the dead-letter stream,
-// marks it terminal in processedKey so stale deliveries cannot revive it, ACKs it, and unlocks.
-// KEYS[1]=streamName, KEYS[2]=dlqStream, KEYS[3]=processedKey, KEYS[4]=lockKey
-// ARGV[1]=groupName, ARGV[2]=messageID, ARGV[3]=outboxID, ARGV[4]=reason, ARGV[5]=attempts, ARGV[6]=failedAt, ARGV[7]=ttlSeconds
+// DlqLua records the failure or uncertain outcome with its Core callback before
+// acknowledging the original stream entry.
 var DlqLua = redis.NewScript(`
+if redis.call("GET", KEYS[4]) ~= ARGV[3] then return 0 end
+redis.call("ZADD", KEYS[7], ARGV[10], ARGV[11])
 redis.call("XADD", KEYS[2], "*",
-	"outbox_id", ARGV[3],
-	"reason", ARGV[4],
-	"attempts", ARGV[5],
-	"failed_at", ARGV[6]
+	"outbox_id", ARGV[4],
+	"reason", ARGV[5],
+	"attempts", ARGV[6],
+	"failed_at", ARGV[7]
 )
-redis.call("SET", KEYS[3], "dead_lettered", "EX", tonumber(ARGV[7]))
+redis.call("SET", KEYS[3], ARGV[8], "EX", ARGV[9])
 redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
-redis.call("DEL", KEYS[4])
+redis.call("DEL", KEYS[4], KEYS[5], KEYS[6])
 return 1
 `)
 
-// SkipTerminalLua atomically records a terminal status (accepted/expired/dead_lettered),
-// ACKs the stream message, and releases the lock.
-// KEYS[1]=streamName, KEYS[2]=processedKey, KEYS[3]=lockKey
-// ARGV[1]=groupName, ARGV[2]=messageID, ARGV[3]=terminalStatus, ARGV[4]=ttlSeconds
-var SkipTerminalLua = redis.NewScript(`
-redis.call("SET", KEYS[2], ARGV[3], "EX", tonumber(ARGV[4]))
-redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
-redis.call("DEL", KEYS[3])
-return 1
+// PromoteDelayedLua moves a retry without a gap between the ZSET and the stream.
+var PromoteDelayedLua = redis.NewScript(`
+local score = redis.call("ZSCORE", KEYS[1], ARGV[1])
+if not score or tonumber(score) > tonumber(ARGV[2]) then return 0 end
+redis.call("XADD", KEYS[2], "*", unpack(ARGV, 3))
+return redis.call("ZREM", KEYS[1], ARGV[1])
 `)
 
-// DelayedPopLua atomically pops up to ARGV[2] due retry entries from the delayed ZSET
-// whose score <= ARGV[1] (current unix timestamp). Returning them to Go preserves zero-cjson
-// portability while preventing duplicate promotions across concurrent scheduler instances.
-// KEYS[1]=delayedZSet
-// ARGV[1]=nowUnixSeconds, ARGV[2]=batchLimit
-var DelayedPopLua = redis.NewScript(`
-local due = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, tonumber(ARGV[2]))
-if #due == 0 then
-	return {}
+// ClaimStatusLua uses the score as a lease and keeps the payload in Redis.
+var ClaimStatusLua = redis.NewScript(`
+local due = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, 1)
+if #due == 0 then return false end
+redis.call("ZADD", KEYS[1], ARGV[2], due[1])
+return due[1]
+`)
+
+// FinishStatusLua updates only the current lease after Core acknowledges or
+// the scheduler requests another attempt.
+var FinishStatusLua = redis.NewScript(`
+local score = redis.call("ZSCORE", KEYS[1], ARGV[1])
+if not score or tonumber(score) ~= tonumber(ARGV[2]) then return 0 end
+if ARGV[3] ~= "" then
+	redis.call("ZADD", KEYS[1], ARGV[4], ARGV[3])
+	if ARGV[3] == ARGV[1] then return 1 end
 end
-for _, member in ipairs(due) do
-	redis.call("ZREM", KEYS[1], member)
-end
-return due
+return redis.call("ZREM", KEYS[1], ARGV[1])
 `)

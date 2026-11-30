@@ -11,10 +11,11 @@ import (
 
 // Config holds runtime settings for the CertiScholar notification & mail engine.
 type Config struct {
-	HTTPPort            string
-	RedisURL            string
-	CoreInternalURL     string
+	HTTPPort             string
+	RedisURL             string
+	CoreInternalURL      string
 	InternalEngineSecret string
+	AllowHTTPOnly        bool
 
 	StreamName      string
 	ConsumerGroup   string
@@ -80,7 +81,8 @@ func Load() (*Config, error) {
 		HTTPPort:             port,
 		RedisURL:             strings.TrimSpace(getEnv("REDIS_URL", "")),
 		CoreInternalURL:      strings.TrimRight(getEnv("CORE_INTERNAL_URL", getEnv("DJANGO_API_URL", "http://localhost:8000")), "/"),
-		InternalEngineSecret: strings.TrimSpace(getEnv("INTERNAL_ENGINE_SECRET", getEnv("CORE_INTERNAL_SECRET", ""))),
+		InternalEngineSecret: strings.TrimSpace(getEnv("INTERNAL_ENGINE_SECRET", "")),
+		AllowHTTPOnly:        getEnvBool("NOTIFY_ALLOW_HTTP_ONLY", false),
 
 		StreamName:      getEnv("STREAM_NAME", "certischolar:notify:dispatch"),
 		ConsumerGroup:   getEnv("CONSUMER_GROUP", "certischolar-notify-workers"),
@@ -132,6 +134,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.MaxRetries < 1 {
 		cfg.MaxRetries = 5
+	}
+	if cfg.RedisURL != "" && cfg.DispatchLockTTL <= cfg.HTTPWriteTimeout+cfg.RedisPersistTimeout {
+		return nil, fmt.Errorf("DISPATCH_LOCK_TTL must exceed HTTP_WRITE_TIMEOUT plus REDIS_PERSIST_TIMEOUT")
 	}
 	if cfg.HTTPPort == "" {
 		return nil, fmt.Errorf("HTTP_PORT must not be empty")

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 )
+
+var errMissingProviderReceipt = errors.New("provider response does not confirm acceptance")
 
 // EmailProvider defines a transactional email transport backend.
 type EmailProvider interface {
@@ -55,10 +58,20 @@ func doJSONRequest(
 	return resp.StatusCode, respBody, nil
 }
 
+type HTTPError struct {
+	Provider       string
+	StatusCode     int
+	QuotaExhausted bool
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("%s API returned HTTP %d", e.Provider, e.StatusCode)
+}
+
 func formatHTTPError(providerName string, statusCode int, body []byte) error {
-	snippet := strings.TrimSpace(string(body))
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
-	return fmt.Errorf("%s API error (HTTP %d): %s", providerName, statusCode, snippet)
+	message := strings.ToLower(string(body))
+	exhausted := statusCode == http.StatusPaymentRequired ||
+		(statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests) &&
+			(strings.Contains(message, "quota") || strings.Contains(message, "daily limit"))
+	return &HTTPError{Provider: providerName, StatusCode: statusCode, QuotaExhausted: exhausted}
 }

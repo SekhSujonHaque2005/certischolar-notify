@@ -77,16 +77,21 @@ func (m *MailjetProvider) Send(ctx context.Context, outboxID, to, subject, htmlB
 
 	var parsed struct {
 		Messages []struct {
-			To []struct {
+			Status string `json:"Status"`
+			To     []struct {
 				MessageID int64 `json:"MessageID"`
 			} `json:"To"`
 		} `json:"Messages"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", nil
+	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed.Messages) != 1 {
+		return "", errMissingProviderReceipt
 	}
-	if len(parsed.Messages) > 0 && len(parsed.Messages[0].To) > 0 {
-		return fmt.Sprintf("%d", parsed.Messages[0].To[0].MessageID), nil
+	message := parsed.Messages[0]
+	if message.Status == "error" {
+		return "", &HTTPError{Provider: "mailjet", StatusCode: http.StatusUnprocessableEntity}
 	}
-	return "", nil
+	if message.Status != "success" || len(message.To) != 1 || message.To[0].MessageID <= 0 {
+		return "", errMissingProviderReceipt
+	}
+	return fmt.Sprintf("%d", message.To[0].MessageID), nil
 }

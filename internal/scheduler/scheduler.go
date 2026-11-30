@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/certischolar/certischolar-notifications/internal/config"
@@ -62,6 +63,22 @@ func (s *Scheduler) Start(ctx context.Context) {
 	defer pollTicker.Stop()
 	defer replayTicker.Stop()
 
+	callbacksDone := make(chan struct{})
+	go func() {
+		defer close(callbacksDone)
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.FlushStatusRetries(ctx)
+			}
+		}
+	}()
+	defer func() { <-callbacksDone }()
+
 	s.logger.Info("scheduler started",
 		"poll_interval", pollInterval.String(),
 		"outbox_replay_interval", replayInterval.String(),
@@ -74,17 +91,18 @@ func (s *Scheduler) Start(ctx context.Context) {
 			return
 		case <-pollTicker.C:
 			s.PromoteDue(ctx)
-			s.FlushStatusRetries(ctx)
 		case <-replayTicker.C:
 			s.TriggerCoreOutboxReplay(ctx)
 		}
 	}
 }
 
-// PromoteDue atomically pops due retry entries and republishes them to the main dispatch stream.
+// PromoteDue moves ready retries to dispatch. A failed XADD leaves the retry queued.
 func (s *Scheduler) PromoteDue(ctx context.Context) int {
 	now := time.Now().Unix()
-	dueEntries, err := lua.DelayedPopLua.Run(ctx, s.rdb, []string{s.cfg.DelayedZSet}, now, 50).StringSlice()
+	entries, err := s.rdb.ZRangeByScore(ctx, s.cfg.DelayedZSet, &redis.ZRangeBy{
+		Min: "-inf", Max: strconv.FormatInt(now, 10), Count: 50,
+	}).Result()
 	if err != nil {
 		if ctx.Err() == nil {
 			s.logger.Warn("delayed retry poll failed", "error", err)
@@ -93,24 +111,28 @@ func (s *Scheduler) PromoteDue(ctx context.Context) int {
 	}
 
 	promoted := 0
-	for _, raw := range dueEntries {
+	for _, raw := range entries {
 		var job map[string]any
-		if err := json.Unmarshal([]byte(raw), &job); err != nil {
-			s.logger.Error("invalid delayed job payload; dropping", "error", err)
-			continue
-		}
+		err := json.Unmarshal([]byte(raw), &job)
 		outboxID, _ := job["outbox_id"].(string)
-		if outboxID == "" {
+		if err != nil || outboxID == "" {
+			s.logger.Error("invalid delayed retry payload")
+			_ = s.rdb.ZRem(ctx, s.cfg.DelayedZSet, raw).Err()
 			continue
 		}
-		if err := s.rdb.XAdd(ctx, &redis.XAddArgs{
-			Stream: s.cfg.StreamName,
-			Values: job,
-		}).Err(); err != nil {
-			s.logger.Warn("failed repromoting delayed job to stream", "outbox_id", outboxID, "error", err)
-			continue
+		args := []any{raw, now}
+		for field, value := range job {
+			switch value.(type) {
+			case string, float64, bool:
+				args = append(args, field, value)
+			}
 		}
-		promoted++
+		moved, err := lua.PromoteDelayedLua.Run(ctx, s.rdb, []string{s.cfg.DelayedZSet, s.cfg.StreamName}, args...).Int()
+		if err != nil {
+			s.logger.Warn("failed promoting delayed notification", "outbox_id", outboxID, "error", err)
+			break
+		}
+		promoted += moved
 	}
 
 	if depth, err := s.rdb.ZCard(ctx, s.cfg.DelayedZSet).Result(); err == nil {
@@ -119,34 +141,58 @@ func (s *Scheduler) PromoteDue(ctx context.Context) int {
 	return promoted
 }
 
-// FlushStatusRetries delivers Core status callbacks that failed during transient Core outages.
+// FlushStatusRetries retains each callback until Core acknowledges it.
+// A crashed scheduler's lease expires and another scheduler can deliver it.
 func (s *Scheduler) FlushStatusRetries(ctx context.Context) int {
 	if s.cfg.StatusRetryZSet == "" {
 		return 0
 	}
-	now := time.Now().Unix()
-	dueEntries, err := lua.DelayedPopLua.Run(ctx, s.rdb, []string{s.cfg.StatusRetryZSet}, now, 50).StringSlice()
-	if err != nil {
-		if ctx.Err() == nil {
-			s.logger.Warn("status retry poll failed", "error", err)
-		}
-		return 0
-	}
-
+	keys := []string{s.cfg.StatusRetryZSet}
 	delivered := 0
-	for _, raw := range dueEntries {
-		var n consumer.StatusNotification
-		if err := json.Unmarshal([]byte(raw), &n); err != nil || n.OutboxID == "" {
-			continue
+	for i := 0; i < 50 && ctx.Err() == nil; i++ {
+		now := time.Now()
+		lease := now.Add(30 * time.Second).Unix()
+		raw, err := lua.ClaimStatusLua.Run(ctx, s.rdb, keys, now.Unix(), lease).Text()
+		if err == redis.Nil {
+			break
 		}
-		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := consumer.PostCoreStatus(pCtx, s.httpClient, s.cfg, n)
-		cancel()
 		if err != nil {
-			_ = consumer.EnqueueStatusRetry(ctx, s.rdb, s.cfg, s.metrics, n)
+			s.logger.Warn("could not claim notification status", "error", err)
+			break
+		}
+
+		var status consumer.StatusNotification
+		if err := json.Unmarshal([]byte(raw), &status); err != nil || status.OutboxID == "" || status.Status == "" {
+			s.logger.Error("invalid persisted notification status")
+			_ = lua.FinishStatusLua.Run(ctx, s.rdb, keys, raw, lease, "", 0).Err()
 			continue
 		}
-		delivered++
+
+		postCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = consumer.PostCoreStatus(postCtx, s.httpClient, s.cfg, status)
+		cancel()
+		var replacement string
+		var due int64
+		if err != nil {
+			delay := min(5*time.Minute, 5*time.Second<<min(6, max(0, status.RetryCount)))
+			status.RetryCount = min(6, status.RetryCount+1)
+			payload, _ := json.Marshal(status)
+			replacement = string(payload)
+			due = time.Now().Add(delay).Unix()
+			s.logger.Warn("Core notification status will retry", "outbox_id", status.OutboxID, "error", err)
+		}
+		finished, finishErr := lua.FinishStatusLua.Run(ctx, s.rdb, keys, raw, lease, replacement, due).Int()
+		if finishErr != nil {
+			s.logger.Warn("notification status lease will expire", "outbox_id", status.OutboxID, "error", finishErr)
+			break
+		}
+		if finished == 1 {
+			if err == nil {
+				delivered++
+			} else {
+				s.metrics.StatusRetryQueued.Add(1)
+			}
+		}
 	}
 	return delivered
 }

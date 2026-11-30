@@ -4,8 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net"
-	"strings"
+	"net/http"
 	"time"
 
 	"github.com/certischolar/certischolar-notifications/internal/config"
@@ -100,23 +99,23 @@ func (d *Dispatcher) Dispatch(ctx context.Context, outboxID, to, subject, htmlBo
 		}
 
 		if outcome == OutcomeAmbiguousTimeout {
-			d.logger.Error("ambiguous provider timeout; halting waterfall to prevent duplicate send",
-				"provider", p.Name(), "outbox_id", outboxID, "error", err)
+			d.logger.Error("provider acceptance is uncertain; halting waterfall",
+				"provider", p.Name(), "outbox_id", outboxID)
 			return OutcomeAmbiguousTimeout, p.Name(), "", err
 		}
 
 		if outcome == OutcomePermanentFailure {
 			d.logger.Error("permanent provider error; halting waterfall",
-				"provider", p.Name(), "outbox_id", outboxID, "error", err)
+				"provider", p.Name(), "outbox_id", outboxID)
 			return OutcomePermanentFailure, p.Name(), "", err
 		}
 
 		if i < len(d.providers)-1 {
 			d.logger.Warn("primary provider failed with transient error; trying fallback",
-				"provider", p.Name(), "fallback", d.providers[i+1].Name(), "outbox_id", outboxID, "error", err)
+				"provider", p.Name(), "fallback", d.providers[i+1].Name(), "outbox_id", outboxID)
 		} else {
 			d.logger.Warn("final fallback provider failed",
-				"provider", p.Name(), "outbox_id", outboxID, "outcome", outcome.String(), "error", err)
+				"provider", p.Name(), "outbox_id", outboxID, "outcome", outcome.String())
 			return outcome, p.Name(), "", err
 		}
 	}
@@ -124,44 +123,26 @@ func (d *Dispatcher) Dispatch(ctx context.Context, outboxID, to, subject, htmlBo
 	return OutcomeDefiniteTransientFailure, "none", "", errors.New("all email providers exhausted or temporarily quota-depleted")
 }
 
-// ClassifyError maps transport/HTTP errors into waterfall control outcomes.
+// ClassifyError permits fallback only after a definite provider rejection.
 func ClassifyError(err error) SendOutcome {
 	if err == nil {
 		return OutcomeAccepted
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	var response *providers.HTTPError
+	if !errors.As(err, &response) {
 		return OutcomeAmbiguousTimeout
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return OutcomeAmbiguousTimeout
-	}
-
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline") || strings.Contains(msg, "client.timeout") {
-		return OutcomeAmbiguousTimeout
-	}
-	if strings.Contains(msg, "http 401") || strings.Contains(msg, "http 403") ||
-		strings.Contains(msg, "http 402") || strings.Contains(msg, "http 429") ||
-		strings.Contains(msg, "quota") || strings.Contains(msg, "credit") ||
-		strings.Contains(msg, "rate limit") || strings.Contains(msg, "limit reached") {
+	switch response.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired, http.StatusTooManyRequests:
 		return OutcomeDefiniteTransientFailure
-	}
-	if strings.Contains(msg, "http 400") || strings.Contains(msg, "http 404") || strings.Contains(msg, "http 422") {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
 		return OutcomePermanentFailure
+	default:
+		return OutcomeAmbiguousTimeout
 	}
-	return OutcomeDefiniteTransientFailure
 }
 
-// IsQuotaExhausted detects provider quota/billing depletion responses.
 func IsQuotaExhausted(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "http 402") ||
-		strings.Contains(msg, "quota") ||
-		strings.Contains(msg, "credit") ||
-		strings.Contains(msg, "limit reached") ||
-		strings.Contains(msg, "daily limit")
+	var response *providers.HTTPError
+	return errors.As(err, &response) && response.QuotaExhausted
 }

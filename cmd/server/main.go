@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/certischolar/certischolar-notifications/internal/scheduler"
 	"github.com/certischolar/certischolar-notifications/internal/sms"
 	"github.com/certischolar/certischolar-notifications/providers"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -31,9 +33,16 @@ func main() {
 		logger.Error("failed loading configuration", "error", err)
 		os.Exit(1)
 	}
+	if !cfg.AllowHTTPOnly && (cfg.RedisURL == "" || cfg.InternalEngineSecret == "") {
+		logger.Error("durable dispatch requires REDIS_URL and INTERNAL_ENGINE_SECRET")
+		os.Exit(1)
+	}
 
 	httpClient := &http.Client{
 		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			MaxIdleConns:        100,
 			MaxIdleConnsPerHost: 25,
@@ -65,18 +74,29 @@ func main() {
 	}
 
 	provs := buildProviders(cfg, httpClient, logger)
+	if len(provs) == 0 && !cfg.AllowHTTPOnly {
+		logger.Error("durable dispatch requires at least one email provider")
+		os.Exit(1)
+	}
 	disp := dispatcher.New(provs, rdb, cfg, logger)
 
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
 
-	var worker *consumer.Worker
+	var background sync.WaitGroup
 	if rdb != nil {
-		worker = consumer.NewWorker(appCtx, rdb, cfg, disp, httpClient, reg, logger)
+		worker := consumer.NewWorker(rdb, cfg, disp, httpClient, reg, logger)
 		cons := consumer.NewConsumer(rdb, cfg, worker, logger)
 		sched := scheduler.New(rdb, cfg, httpClient, reg, logger)
-		go cons.Start(appCtx)
-		go sched.Start(appCtx)
+		background.Add(2)
+		go func() {
+			defer background.Done()
+			cons.Start(appCtx)
+		}()
+		go func() {
+			defer background.Done()
+			sched.Start(appCtx)
+		}()
 	}
 
 	mux := newRouter(cfg, rdb, disp, httpClient, reg, logger)
@@ -84,6 +104,9 @@ func main() {
 		Addr:              ":" + cfg.HTTPPort,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      cfg.HTTPWriteTimeout,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -108,8 +131,15 @@ func main() {
 	_ = srv.Shutdown(shutCtx)
 
 	cancelApp()
-	if worker != nil {
-		worker.Close()
+	drained := make(chan struct{})
+	go func() {
+		background.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-shutCtx.Done():
+		logger.Warn("notification worker shutdown deadline reached")
 	}
 	logger.Info("certischolar-notifications shutdown complete")
 }
@@ -119,11 +149,12 @@ func connectRedis(cfg *config.Config) (*redis.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(strings.ToLower(cfg.RedisURL), "rediss://") && opts.TLSConfig == nil {
-		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if opts.TLSConfig != nil {
+		opts.TLSConfig.MinVersion = tls.VersionTLS12
 	}
 	opts.ReadTimeout = cfg.StreamBlockDuration + 10*time.Second
 	opts.WriteTimeout = 5 * time.Second
+	opts.ContextTimeoutEnabled = true
 
 	rdb := redis.NewClient(opts)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -169,8 +200,8 @@ func newRouter(
 			"srs_ref": "CS-SRS-002-FR10.1",
 		})
 	}
-	mux.HandleFunc("/healthz", liveHandler)
-	mux.HandleFunc("/health/live", liveHandler)
+	mux.HandleFunc("GET /healthz", liveHandler)
+	mux.HandleFunc("GET /health/live", liveHandler)
 
 	readyHandler := func(w http.ResponseWriter, r *http.Request) {
 		redisState := "disabled"
@@ -216,10 +247,10 @@ func newRouter(
 			"providers":   disp.Providers(),
 		})
 	}
-	mux.HandleFunc("/readyz", readyHandler)
-	mux.HandleFunc("/health/ready", readyHandler)
+	mux.HandleFunc("GET /readyz", readyHandler)
+	mux.HandleFunc("GET /health/ready", readyHandler)
 
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		reg.WritePrometheus(w)
 	})
@@ -229,5 +260,10 @@ func newRouter(
 	mux.Handle("/v1/notifications/email", emailH)
 	mux.Handle("/v1/notifications/sms", smsH)
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-ID", uuid.NewString())
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		mux.ServeHTTP(w, r)
+	})
 }

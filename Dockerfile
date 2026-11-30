@@ -1,16 +1,15 @@
-# Multi-stage Docker build for CertiScholar Notifications
-FROM golang:1.23-alpine AS builder
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
+COPY cmd ./cmd
+COPY internal ./internal
+COPY providers ./providers
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-w -s" -o /certischolar-notifications ./cmd/server
 
-COPY go.mod go.sum* ./
-RUN go mod download
-
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-w -s" -o /certischolar-notifications ./cmd/server
-
-FROM alpine:3.21
-RUN apk --no-cache add ca-certificates tzdata
-WORKDIR /root/
-COPY --from=builder /certischolar-notifications .
+FROM scratch
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /certischolar-notifications /certischolar-notifications
+USER 65532:65532
 EXPOSE 8081
-CMD ["./certischolar-notifications"]
+ENTRYPOINT ["/certischolar-notifications"]

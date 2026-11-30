@@ -72,8 +72,8 @@ func (r *ResendProvider) Send(ctx context.Context, outboxID, to, subject, htmlBo
 	var parsed struct {
 		ID string `json:"id"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", nil
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.ID == "" {
+		return "", errMissingProviderReceipt
 	}
 	return parsed.ID, nil
 }

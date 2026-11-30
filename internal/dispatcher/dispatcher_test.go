@@ -2,7 +2,7 @@ package dispatcher
 
 import (
 	"context"
-	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -34,7 +34,7 @@ func TestWaterfallFallbackAndQuotaShortCircuit(t *testing.T) {
 			name: "brevo",
 			fn: func(ctx context.Context, id, to, sub, body string) (string, error) {
 				brevoCalls++
-				return "", errors.New("brevo API error (HTTP 402): daily quota reached")
+				return "", &providers.HTTPError{Provider: "brevo", StatusCode: http.StatusPaymentRequired, QuotaExhausted: true}
 			},
 		},
 		&stubProvider{
