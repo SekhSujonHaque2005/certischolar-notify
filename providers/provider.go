@@ -62,16 +62,24 @@ type HTTPError struct {
 	Provider       string
 	StatusCode     int
 	QuotaExhausted bool
+	Message        string
 }
 
 func (e *HTTPError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("%s API returned HTTP %d: %s", e.Provider, e.StatusCode, e.Message)
+	}
 	return fmt.Sprintf("%s API returned HTTP %d", e.Provider, e.StatusCode)
 }
 
 func formatHTTPError(providerName string, statusCode int, body []byte) error {
-	message := strings.ToLower(string(body))
+	raw := strings.Join(strings.Fields(strings.TrimSpace(string(body))), " ")
+	if len(raw) > 240 {
+		raw = raw[:240]
+	}
+	message := strings.ToLower(raw)
 	exhausted := statusCode == http.StatusPaymentRequired ||
 		(statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests) &&
 			(strings.Contains(message, "quota") || strings.Contains(message, "daily limit"))
-	return &HTTPError{Provider: providerName, StatusCode: statusCode, QuotaExhausted: exhausted}
+	return &HTTPError{Provider: providerName, StatusCode: statusCode, QuotaExhausted: exhausted, Message: raw}
 }

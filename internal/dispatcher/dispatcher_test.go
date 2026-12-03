@@ -93,3 +93,26 @@ func TestAmbiguousTimeoutHaltsWaterfall(t *testing.T) {
 		t.Fatal("fallback provider must NOT be called on ambiguous timeout")
 	}
 }
+
+func TestDefiniteHTTPRejectionFallsBackToNextProvider(t *testing.T) {
+	cfg := &config.Config{KeyPrefix: "certischolar:notify"}
+	d := New([]providers.EmailProvider{
+		&stubProvider{
+			name: "brevo",
+			fn: func(ctx context.Context, id, to, sub, body string) (string, error) {
+				return "", &providers.HTTPError{Provider: "brevo", StatusCode: http.StatusBadRequest, Message: "unverified sender"}
+			},
+		},
+		&stubProvider{
+			name: "mailjet",
+			fn: func(ctx context.Context, id, to, sub, body string) (string, error) {
+				return "mj-fallback-1", nil
+			},
+		},
+	}, nil, cfg, nil)
+
+	outcome, prov, msgID, err := d.Dispatch(context.Background(), "job-400", "a@lpu.in", "Sub", "<p>Hi</p>")
+	if err != nil || outcome != OutcomeAccepted || prov != "mailjet" || msgID != "mj-fallback-1" {
+		t.Fatalf("expected fallback acceptance via mailjet, got outcome=%v prov=%s id=%s err=%v", outcome, prov, msgID, err)
+	}
+}

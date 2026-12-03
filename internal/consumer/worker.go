@@ -194,12 +194,16 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg redis.XMessage) {
 		return
 	}
 	w.metrics.ProcessedTotal.Add(1)
-	outcome, provider, messageID, _ := w.dispatcher.Dispatch(workCtx, job.outboxID, to, subject, finalHTML)
+	outcome, provider, messageID, dispatchErr := w.dispatcher.Dispatch(workCtx, job.outboxID, to, subject, finalHTML)
 
 	// An interrupted Redis commit leaves the send intent visible to a reclaiming
 	// worker, which moves the uncertain attempt to reconciliation.
 	persistCtx, cancelPersist := context.WithTimeout(context.Background(), w.cfg.RedisPersistTimeout)
 	defer cancelPersist()
+	errReason := ""
+	if dispatchErr != nil {
+		errReason = dispatchErr.Error()
+	}
 	switch outcome {
 	case dispatcher.OutcomeAccepted:
 		if w.complete(persistCtx, job, "accepted", job.status("accepted", provider, messageID, "")) {
@@ -207,12 +211,21 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg redis.XMessage) {
 		}
 	case dispatcher.OutcomePermanentFailure:
 		w.metrics.FailedTotal.Add(1)
-		w.moveToDLQ(persistCtx, job, provider, "Provider permanently rejected the message")
+		if errReason == "" {
+			errReason = "Provider permanently rejected the message"
+		}
+		w.moveToDLQ(persistCtx, job, provider, errReason)
 	case dispatcher.OutcomeAmbiguousTimeout:
-		w.haltForReconciliation(persistCtx, job, provider, "Provider outcome unknown after timeout or connection failure")
+		if errReason == "" {
+			errReason = "Provider outcome unknown after timeout or connection failure"
+		}
+		w.haltForReconciliation(persistCtx, job, provider, errReason)
 	default:
 		w.metrics.FailedTotal.Add(1)
-		w.retry(persistCtx, job, to, template, subject, htmlBody, priority, "Provider temporarily rejected the message")
+		if errReason == "" {
+			errReason = "Provider temporarily rejected the message"
+		}
+		w.retry(persistCtx, job, to, template, subject, htmlBody, priority, errReason)
 	}
 }
 

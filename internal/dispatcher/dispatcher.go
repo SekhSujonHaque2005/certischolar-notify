@@ -69,12 +69,17 @@ func (d *Dispatcher) Providers() []string {
 }
 
 // Dispatch executes the waterfall: Brevo -> Mailjet -> Resend.
-// It halts immediately on OutcomeAmbiguousTimeout or OutcomePermanentFailure to preserve
-// zero-duplicate safety and avoid spamming invalid addresses.
+// It halts immediately on OutcomeAmbiguousTimeout to preserve zero-duplicate safety,
+// and falls back across providers on definite HTTP rejections.
 func (d *Dispatcher) Dispatch(ctx context.Context, outboxID, to, subject, htmlBody string) (SendOutcome, string, string, error) {
 	if len(d.providers) == 0 {
 		return OutcomePermanentFailure, "none", "", errors.New("no email providers configured")
 	}
+
+	var lastOutcome SendOutcome
+	var lastProvider string
+	var lastErr error
+	sawTransient := false
 
 	for i, p := range d.providers {
 		quotaKey := d.cfg.QuotaKey(p.Name())
@@ -92,6 +97,10 @@ func (d *Dispatcher) Dispatch(ctx context.Context, outboxID, to, subject, htmlBo
 		}
 
 		outcome := ClassifyError(err)
+		lastOutcome, lastProvider, lastErr = outcome, p.Name(), err
+		if outcome == OutcomeDefiniteTransientFailure {
+			sawTransient = true
+		}
 
 		if d.rdb != nil && IsQuotaExhausted(err) {
 			_ = d.rdb.Set(ctx, quotaKey, "1", 6*time.Hour).Err()
@@ -100,27 +109,25 @@ func (d *Dispatcher) Dispatch(ctx context.Context, outboxID, to, subject, htmlBo
 
 		if outcome == OutcomeAmbiguousTimeout {
 			d.logger.Error("provider acceptance is uncertain; halting waterfall",
-				"provider", p.Name(), "outbox_id", outboxID)
+				"provider", p.Name(), "outbox_id", outboxID, "error", err)
 			return OutcomeAmbiguousTimeout, p.Name(), "", err
 		}
 
-		if outcome == OutcomePermanentFailure {
-			d.logger.Error("permanent provider error; halting waterfall",
-				"provider", p.Name(), "outbox_id", outboxID)
-			return OutcomePermanentFailure, p.Name(), "", err
-		}
-
 		if i < len(d.providers)-1 {
-			d.logger.Warn("primary provider failed with transient error; trying fallback",
-				"provider", p.Name(), "fallback", d.providers[i+1].Name(), "outbox_id", outboxID)
-		} else {
-			d.logger.Warn("final fallback provider failed",
-				"provider", p.Name(), "outbox_id", outboxID, "outcome", outcome.String())
-			return outcome, p.Name(), "", err
+			d.logger.Warn("provider rejected message; trying fallback",
+				"provider", p.Name(), "fallback", d.providers[i+1].Name(), "outbox_id", outboxID, "outcome", outcome.String(), "error", err)
 		}
 	}
 
-	return OutcomeDefiniteTransientFailure, "none", "", errors.New("all email providers exhausted or temporarily quota-depleted")
+	if lastErr == nil {
+		return OutcomeDefiniteTransientFailure, "none", "", errors.New("all email providers exhausted or temporarily quota-depleted")
+	}
+	if sawTransient {
+		lastOutcome = OutcomeDefiniteTransientFailure
+	}
+	d.logger.Warn("all email providers failed",
+		"provider", lastProvider, "outbox_id", outboxID, "outcome", lastOutcome.String(), "error", lastErr)
+	return lastOutcome, lastProvider, "", lastErr
 }
 
 // ClassifyError permits fallback only after a definite provider rejection.
